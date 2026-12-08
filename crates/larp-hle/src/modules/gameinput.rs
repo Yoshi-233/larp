@@ -1628,8 +1628,43 @@ mod host {
         }
     }
 
+    fn xinput_pad(slot: usize, packets: &mut Packets) -> Option<PadState> {
+        if CONNECTED[slot].load(Ordering::Relaxed) {
+            let mut state = XINPUT_STATE::default();
+            let asked = Instant::now();
+            // SAFETY: room for the state.
+            let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+            stats::get_state(asked.elapsed(), !failed);
+            if !failed {
+                ps_slot(slot, u64::MAX);
+                let down = u32::from(state.Gamepad.wButtons)
+                    | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
+                    | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
+                let pad = convert(&state.Gamepad);
+                packets.read(slot, state.dwPacketNumber, down, &pad);
+                return Some(pad);
+            }
+            CONNECTED[slot].store(false, Ordering::Relaxed);
+            packets.gone(slot);
+        }
+        None
+    }
+
+    fn hid_pad(slot: usize, pads: &[(u64, PadState)]) -> Option<PadState> {
+        if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, pads, |i| {
+            PS_SLOT_IDS[i].load(Ordering::Relaxed)
+        }) {
+            ps_slot(slot, ps_id);
+            ACTIVITY.observe(slot, &ps_pad, now());
+            return Some(ps_pad);
+        }
+        ps_slot(slot, u64::MAX);
+        None
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
+        readings: [Option<PadState>; PADS],
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
     }
@@ -1655,35 +1690,12 @@ mod host {
                 } else {
                     super::playstation::pads()
                 };
+                self.readings = super::playstation::poll_native_slots(
+                    |i| xinput_pad(i, &mut self.packets),
+                    |i| hid_pad(i, &self.ps_cache),
+                );
             }
-            if CONNECTED[slot].load(Ordering::Relaxed) {
-                let mut state = XINPUT_STATE::default();
-                let asked = Instant::now();
-                // SAFETY: room for the state.
-                let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
-                stats::get_state(asked.elapsed(), !failed);
-                if !failed {
-                    ps_slot(slot, u64::MAX);
-                    let down = u32::from(state.Gamepad.wButtons)
-                        | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
-                        | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-                    let pad = convert(&state.Gamepad);
-                    self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                    return Some(pad);
-                }
-                CONNECTED[slot].store(false, Ordering::Relaxed);
-                self.packets.gone(slot);
-            }
-            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
-                PS_SLOT_IDS[i].load(Ordering::Relaxed)
-            }) {
-                ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
-                return Some(ps_pad);
-            }
-            ps_slot(slot, u64::MAX);
-            None
+            self.readings[slot]
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
