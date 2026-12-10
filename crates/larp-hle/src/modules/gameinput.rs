@@ -251,6 +251,58 @@ impl PadState {
     }
 }
 
+/// The kind of device the player used last, for prompts that follow it
+/// (`LARP_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button or a mouse movement.
+    KeyboardMouse,
+    /// A host pad read through XInput or SDL, which do not say what it is.
+    Pad,
+    /// A DualSense or DualShock 4 read over native HID.
+    PlayStationPad,
+}
+
+/// [`LastInput`] as a number; 0 until anything is used.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any is used.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
+    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
+        assert_eq!(LastInput::from_code(input.code()), Some(input));
+    }
+    assert_eq!(LastInput::from_code(0), None);
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -351,6 +403,9 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
+        if pad.pressed() {
+            note_input(LastInput::Pad);
+        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -1005,6 +1060,9 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        }
+        if !keys.is_empty() {
+            note_input(LastInput::KeyboardMouse);
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
@@ -1768,7 +1826,7 @@ mod host {
         }
     }
 
-    fn xinput_pad(slot: usize, packets: &mut Packets) -> Option<PadState> {
+    fn xinput_state(slot: usize, packets: &mut Packets) -> Option<XINPUT_STATE> {
         if CONNECTED[slot].load(Ordering::Relaxed) {
             let mut state = XINPUT_STATE::default();
             let asked = Instant::now();
@@ -1776,13 +1834,7 @@ mod host {
             let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
             stats::get_state(asked.elapsed(), !failed);
             if !failed {
-                ps_slot(slot, u64::MAX);
-                let down = u32::from(state.Gamepad.wButtons)
-                    | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
-                    | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-                let pad = convert(&state.Gamepad);
-                packets.read(slot, state.dwPacketNumber, down, &pad);
-                return Some(pad);
+                return Some(state);
             }
             CONNECTED[slot].store(false, Ordering::Relaxed);
             packets.gone(slot);
@@ -1790,21 +1842,9 @@ mod host {
         None
     }
 
-    fn hid_pad(slot: usize, pads: &[(u64, PadState)]) -> Option<PadState> {
-        if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, pads, |i| {
-            PS_SLOT_IDS[i].load(Ordering::Relaxed)
-        }) {
-            ps_slot(slot, ps_id);
-            ACTIVITY.observe(slot, &ps_pad, now());
-            return Some(ps_pad);
-        }
-        ps_slot(slot, u64::MAX);
-        None
-    }
-
     #[derive(Default)]
     pub(super) struct Host {
-        readings: [Option<PadState>; PADS],
+        xinput: [Option<XINPUT_STATE>; PADS],
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
     }
@@ -1830,12 +1870,33 @@ mod host {
                 } else {
                     super::playstation::pads_into(&mut self.ps_cache);
                 }
-                self.readings = super::playstation::poll_native_slots(
-                    |i| xinput_pad(i, &mut self.packets),
-                    |i| hid_pad(i, &self.ps_cache),
+                self.xinput = super::playstation::read_xinput_slots(
+                    |i| xinput_state(i, &mut self.packets),
+                    |i| ps_slot(i, u64::MAX),
                 );
             }
-            self.readings[slot]
+            // Publish readings in slot order so automatic button prompts follow
+            // the same input when both kinds of pad are active in one poll.
+            if let Some(state) = &self.xinput[slot] {
+                let down = u32::from(state.Gamepad.wButtons)
+                    | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
+                    | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
+                let pad = convert(&state.Gamepad);
+                self.packets.read(slot, state.dwPacketNumber, down, &pad);
+                return Some(pad);
+            }
+            if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
+                PS_SLOT_IDS[i].load(Ordering::Relaxed)
+            }) {
+                ps_slot(slot, ps_id);
+                ACTIVITY.observe(slot, &ps_pad, now());
+                if ps_pad.pressed() {
+                    note_input(LastInput::PlayStationPad);
+                }
+                return Some(ps_pad);
+            }
+            ps_slot(slot, u64::MAX);
+            None
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
