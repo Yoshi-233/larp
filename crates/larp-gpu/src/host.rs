@@ -5834,9 +5834,8 @@ impl Drop for Deferred {
 /// the frame while the title records the next one. What is left out with
 /// it: the look whether the presented frame is black (diagnostics; it
 /// reads the frame back at once). A frame that is saved or listed is
-/// presented the old way. Once every second and a half a submission
-/// settles the flights all the same, for the sweep that lets idle host
-/// objects go (it needs nothing in the air).
+/// presented the old way. A submission can release idle host objects
+/// while flights are still in the air (see [`Host::sweep`]).
 ///
 /// What it assumes beyond today: memory the title rewrites between two of
 /// its submissions, without waiting for the first, may be seen by the
@@ -6757,12 +6756,8 @@ impl ReadSettle {
     }
 }
 
-/// With the present sent ahead ([`late`]): at least this many
-/// milliseconds between the settles made so that the sweep finds nothing
-/// in the air. Each settles every flight, with the card's work and the
-/// copy-back still to wait for: one run (3.6 frames a second) made 0.2 a
-/// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
-/// (copies of windows) that long before they are let go.
+/// Longer interval in milliseconds between sweeps behind active flights.
+/// Idle host objects can stay around longer before they are let go.
 const SWEEP_SETTLE_MS: u64 = 5000;
 
 /// What the flights in the air may write ([`Line`]'s `written` and
@@ -8487,7 +8482,7 @@ fn inline_small_copies(host: &Host) -> bool {
     *ASKED.get_or_init(|| larp_core::switch::on("LARP_INLINE_SMALL_COPIES")) && host.is_uma()
 }
 
-/// `LARP_SWEEP_SETTLE=1`: restores the legacy 5 s full-GPU settle before `sweep()`.
+/// `LARP_SWEEP_SETTLE=1` selects the longer interval in [`sweep_due`].
 fn sweep_settle() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_SWEEP_SETTLE"))
@@ -11750,10 +11745,6 @@ impl Host {
     fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
         // Behind flights the sweep runs without draining the GPU pipeline:
         // stage::sweep and shadow::let_go_idle guard in-flight resources via
         // IDLE_FRAMES, refcounts, and deferred retirement (`retire_release`).
@@ -18332,16 +18323,14 @@ mod execute_own_retirement_tests {
             .collect();
         assert_eq!(chained, vec![0x1000, 0x2000, 0x3000]);
 
-        // Present-only or drained frames (`behind == false`) always sweep;
-        // with the settle, frames behind active flights sweep only after
-        // `SWEEP_SETTLE_MS`.
+        // The longer interval applies only behind active flights.
         assert!(should_sweep_before_submit(false, 100, 100));
         assert!(!should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS, 100));
         assert!(should_sweep_before_submit(true, 100 + SWEEP_SETTLE_MS + 1, 100));
     }
 
-    /// Behind flights the sweep runs once a second; with `LARP_SWEEP_SETTLE=1`
-    /// after the 5 s settle; with no flights at once.
+    /// Behind flights the sweep is due after 1 s by default or 5 s with
+    /// `LARP_SWEEP_SETTLE=1`. With no flights it is due at once.
     #[test]
     fn behind_flights_the_sweep_runs_once_a_second() {
         assert!(sweep_due(false, false, 100, 100));
